@@ -7,8 +7,12 @@ import streamlit as st
 from src.pdf_processor import (
     PDFExtractionError,
     PDFExtractionResult,
+    TextChunk,
     extract_text_from_bytes,
+    split_text_into_chunks,
 )
+
+SAMPLE_CHUNK_PREVIEW_LIMIT = 5
 
 
 def configure_logging() -> None:
@@ -21,11 +25,14 @@ def configure_logging() -> None:
         )
 
 
-def render_extraction_results(result: PDFExtractionResult) -> None:
-    """Display page count metrics and an expandable preview of extracted text."""
-    col1, col2 = st.columns(2)
+def render_extraction_results(
+    result: PDFExtractionResult, chunks: list[TextChunk]
+) -> None:
+    """Display page metrics, extracted text preview, and sample chunk previews."""
+    col1, col2, col3 = st.columns(3)
     col1.metric("Total Pages", result.total_pages)
     col2.metric("Pages with Text", result.non_empty_pages)
+    col3.metric("Total Chunks", len(chunks))
 
     if not result.has_text:
         st.warning(
@@ -42,6 +49,25 @@ def render_extraction_results(result: PDFExtractionResult) -> None:
             height=400,
             disabled=True,
         )
+
+    if chunks:
+        sample_chunks = chunks[:SAMPLE_CHUNK_PREVIEW_LIMIT]
+        with st.expander(
+            f"Preview Sample Chunks ({len(sample_chunks)} of {len(chunks)})",
+            expanded=True,
+        ):
+            for chunk in sample_chunks:
+                st.markdown(
+                    f"**Chunk ID:** `{chunk.chunk_id}` | **Page:** {chunk.page_number}"
+                )
+                st.text_area(
+                    label=f"Content for {chunk.chunk_id}",
+                    value=chunk.text,
+                    height=140,
+                    disabled=True,
+                    label_visibility="collapsed",
+                    key=f"chunk_preview_{chunk.chunk_id}",
+                )
 
 
 def main() -> None:
@@ -70,12 +96,13 @@ def main() -> None:
     )
 
     try:
-        with st.spinner("Extracting text from PDF..."):
+        with st.spinner("Extracting and chunking PDF text..."):
             result = extract_text_from_bytes(
                 pdf_bytes=uploaded_file.getvalue(),
                 filename=uploaded_file.name,
             )
-    except PDFExtractionError as exc:
+            chunks = split_text_into_chunks(result)
+    except (PDFExtractionError, ValueError) as exc:
         logger.warning("Handled PDF error for '%s': %s", uploaded_file.name, exc)
         st.error(str(exc))
         return
@@ -84,7 +111,7 @@ def main() -> None:
         st.error("An unexpected error occurred while processing the PDF.")
         return
 
-    render_extraction_results(result)
+    render_extraction_results(result, chunks)
 
 
 if __name__ == "__main__":
