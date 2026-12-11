@@ -1,22 +1,14 @@
-# Frontend
+# Milestone 1: Frontend & PDF text extraction
 streamlit>=1.38.0
-
-# PDF text extraction (PyMuPDF)
 pymupdf>=1.24.0
 
-# Document processing & retrieval (LangChain)
-langchain>=0.3.0
-langchain-community>=0.3.0
-langchain-text-splitters>=0.3.0
-langchain-chroma>=0.1.4
-
-# Vector database
-chromadb>=0.5.0
-
-# Environment configuration
-python-dotenv>=1.0.1
-
-# LLM & Embedding Provider (uncomment the provider you plan to use)
+# Upcoming milestones (keep commented until needed):
+# python-dotenv>=1.0.1
+# langchain>=0.3.0
+# langchain-community>=0.3.0
+# langchain-text-splitters>=0.3.0
+# langchain-chroma>=0.1.4
+# chromadb>=0.5.0
 # langchain-openai>=0.2.0
 # langchain-google-genai>=2.0.0
 # langchain-anthropic>=0.2.0
