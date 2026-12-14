@@ -16,6 +16,10 @@ if load_dotenv is not None:
 # Storage paths
 UPLOAD_DIR = BASE_DIR / os.getenv("UPLOAD_DIR", "data/uploads")
 CHROMA_PERSIST_DIR = BASE_DIR / os.getenv("CHROMA_PERSIST_DIR", "data/chroma_db")
+DEFAULT_CHROMA_COLLECTION = "pdf_chunks"
+CHROMA_COLLECTION_NAME = os.getenv(
+    "CHROMA_COLLECTION_NAME", DEFAULT_CHROMA_COLLECTION
+)
 
 # Model settings
 DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"

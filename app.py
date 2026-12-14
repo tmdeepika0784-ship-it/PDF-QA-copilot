@@ -18,6 +18,12 @@ from src.pdf_processor import (
     extract_text_from_bytes,
     split_text_into_chunks,
 )
+from src.vector_store import (
+    VectorStoreError,
+    VectorStoreSummary,
+    get_collection_info,
+    store_embedded_chunks,
+)
 
 SAMPLE_CHUNK_PREVIEW_LIMIT = 5
 EMBEDDING_PREVIEW_VALUES_LIMIT = 8
@@ -38,8 +44,10 @@ def render_extraction_results(
     chunks: list[TextChunk],
     embedded_chunks: list[EmbeddedChunk],
     embedding_error: str | None = None,
+    vector_summary: VectorStoreSummary | None = None,
+    vector_error: str | None = None,
 ) -> None:
-    """Display page metrics, extracted text, sample chunks, and embedding summary."""
+    """Display page metrics, extracted text, chunks, embeddings, and DB storage status."""
     col1, col2, col3 = st.columns(3)
     col1.metric("Total Pages", result.total_pages)
     col2.metric("Pages with Text", result.non_empty_pages)
@@ -112,6 +120,19 @@ def render_extraction_results(
                 language="python",
             )
 
+    if vector_error:
+        st.error(vector_error)
+    elif vector_summary is not None and vector_summary.stored_count > 0:
+        db_col1, db_col2, db_col3 = st.columns(3)
+        db_col1.metric("Records Stored", vector_summary.stored_count)
+        db_col2.metric("Collection Name", vector_summary.collection_name)
+        db_col3.metric("Total Stored Records", vector_summary.total_count)
+        st.success(
+            f"Stored {vector_summary.stored_count} record(s) in ChromaDB collection "
+            f"'{vector_summary.collection_name}' "
+            f"(Total records stored: {vector_summary.total_count})."
+        )
+
 
 def main() -> None:
     """Render the Streamlit UI for uploading PDFs and previewing extracted text."""
@@ -130,6 +151,15 @@ def main() -> None:
 
     if uploaded_file is None:
         st.info("Upload a PDF above to get started.")
+        try:
+            collection_info = get_collection_info()
+            if collection_info.total_count > 0:
+                st.caption(
+                    f"ChromaDB collection '{collection_info.collection_name}' currently "
+                    f"stores {collection_info.total_count} persisted record(s)."
+                )
+        except Exception:
+            pass
         return
 
     logger.info(
@@ -139,15 +169,21 @@ def main() -> None:
     )
 
     pdf_bytes = uploaded_file.getvalue()
-    file_signature = f"{uploaded_file.name}:{hashlib.sha256(pdf_bytes).hexdigest()}"
+    document_hash = hashlib.sha256(pdf_bytes).hexdigest()
+    file_signature = f"{uploaded_file.name}:{document_hash}"
     cached_payload = st.session_state.get("processed_payload")
 
     if (
         st.session_state.get("processed_file_signature") == file_signature
         and cached_payload is not None
     ):
-        result, chunks, embedded_chunks = cached_payload
-        render_extraction_results(result, chunks, embedded_chunks)
+        result, chunks, embedded_chunks, vector_summary = cached_payload
+        render_extraction_results(
+            result,
+            chunks,
+            embedded_chunks,
+            vector_summary=vector_summary,
+        )
         return
 
     extraction_cache = st.session_state.setdefault("extraction_cache_by_file", {})
@@ -220,11 +256,41 @@ def main() -> None:
             progress_bar.empty()
             status_placeholder.empty()
 
-    if embedding_error is None:
-        st.session_state["processed_file_signature"] = file_signature
-        st.session_state["processed_payload"] = (result, chunks, embedded_chunks)
+    vector_summary: VectorStoreSummary | None = None
+    vector_error: str | None = None
 
-    render_extraction_results(result, chunks, embedded_chunks, embedding_error)
+    if embedding_error is None and embedded_chunks:
+        try:
+            with st.spinner("Storing embeddings in ChromaDB..."):
+                vector_summary = store_embedded_chunks(
+                    embedded_chunks=embedded_chunks,
+                    filename=uploaded_file.name,
+                    document_hash=document_hash,
+                )
+        except (VectorStoreError, ValueError) as exc:
+            logger.warning("ChromaDB storage failed for '%s': %s", uploaded_file.name, exc)
+            vector_error = str(exc)
+        except Exception:
+            logger.exception("Unexpected ChromaDB error for '%s'.", uploaded_file.name)
+            vector_error = "An unexpected error occurred while storing embeddings in ChromaDB."
+
+    if embedding_error is None and vector_error is None:
+        st.session_state["processed_file_signature"] = file_signature
+        st.session_state["processed_payload"] = (
+            result,
+            chunks,
+            embedded_chunks,
+            vector_summary,
+        )
+
+    render_extraction_results(
+        result,
+        chunks,
+        embedded_chunks,
+        embedding_error=embedding_error,
+        vector_summary=vector_summary,
+        vector_error=vector_error,
+    )
 
 
 if __name__ == "__main__":
