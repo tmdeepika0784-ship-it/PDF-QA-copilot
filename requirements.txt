@@ -1,14 +1,15 @@
-# Milestone 1: Frontend & PDF text extraction
+# Milestone 1 & 2: Frontend, PDF text extraction, and text chunking
 streamlit>=1.38.0
 pymupdf>=1.24.0
 
+# Milestone 3: Environment config & Google Gemini embeddings
+python-dotenv>=1.0.1
+google-genai>=1.0.0
+
 # Upcoming milestones (keep commented until needed):
-# python-dotenv>=1.0.1
 # langchain>=0.3.0
 # langchain-community>=0.3.0
 # langchain-text-splitters>=0.3.0
 # langchain-chroma>=0.1.4
 # chromadb>=0.5.0
-# langchain-openai>=0.2.0
 # langchain-google-genai>=2.0.0
-# langchain-anthropic>=0.2.0
