@@ -17,6 +17,7 @@ except ImportError:  # Allows clear error handling if chromadb is not installed 
 logger = logging.getLogger(__name__)
 
 DEFAULT_UPSERT_BATCH_SIZE = 100
+DEFAULT_TOP_K = 5
 
 
 class VectorStoreError(Exception):
@@ -41,6 +42,29 @@ class CollectionInfo:
     total_count: int
     persist_directory: str
     metadata: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class RetrievedChunk:
+    """A retrieved chunk from ChromaDB paired with metadata and distance."""
+
+    record_id: str
+    chunk_id: str
+    text: str
+    filename: str
+    document_hash: str
+    page_number: int
+    distance: float
+    distance_metric: str
+
+
+@dataclass(frozen=True)
+class StoredDocumentInfo:
+    """Summary of a distinct PDF document currently stored in ChromaDB."""
+
+    filename: str
+    document_hash: str
+    chunk_count: int
 
 
 def build_chroma_record_id(document_hash: str, chunk_id: str) -> str:
@@ -279,8 +303,184 @@ def get_collection_info(
     )
 
 
-def retrieve_relevant_chunks(query: str, top_k: int = 4) -> list[str]:
-    """Retrieve the most relevant text chunks from ChromaDB for a user query."""
-    raise NotImplementedError(
-        "Similarity search will be implemented in an upcoming milestone."
+def get_collection_distance_metric(
+    collection: Any,
+) -> str:
+    """Return the configured HNSW distance metric for a ChromaDB collection."""
+    metadata = getattr(collection, "metadata", None)
+    if isinstance(metadata, dict) and metadata.get("hnsw:space"):
+        return str(metadata["hnsw:space"])
+
+    config_json = getattr(collection, "configuration_json", None)
+    if isinstance(config_json, dict):
+        hnsw_config = config_json.get("hnsw")
+        if isinstance(hnsw_config, dict) and hnsw_config.get("space"):
+            return str(hnsw_config["space"])
+
+    return "l2"
+
+
+def _validate_query_embedding(query_embedding: Sequence[float]) -> list[float]:
+    """Validate and coerce a query embedding vector to a non-empty list of floats."""
+    if isinstance(query_embedding, (str, bytes)) or not isinstance(
+        query_embedding, Sequence
+    ):
+        raise ValueError("query_embedding must be a non-empty sequence of numbers.")
+    if not query_embedding:
+        raise ValueError("query_embedding must not be empty.")
+
+    vector: list[float] = []
+    for value in query_embedding:
+        if isinstance(value, bool):
+            raise ValueError("query_embedding values must be numeric, not boolean.")
+        try:
+            vector.append(float(value))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("query_embedding values must be numeric.") from exc
+
+    return vector
+
+
+def query_similar_chunks(
+    query_embedding: Sequence[float],
+    top_k: int = DEFAULT_TOP_K,
+    document_hash: str | None = None,
+    collection_name: str = CHROMA_COLLECTION_NAME,
+    persist_directory: Path | str | None = None,
+    client: Any | None = None,
+) -> list[RetrievedChunk]:
+    """Search ChromaDB using a query embedding and return top-k chunks in relevance order."""
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
+        raise ValueError("top_k must be a positive integer.")
+
+    cleaned_vector = _validate_query_embedding(query_embedding)
+
+    cleaned_hash: str | None = None
+    if document_hash is not None:
+        if not isinstance(document_hash, str) or not document_hash.strip():
+            raise ValueError("document_hash must be a non-empty string when provided.")
+        cleaned_hash = document_hash.strip()
+
+    collection = get_or_create_collection(
+        client=client,
+        collection_name=collection_name,
+        persist_directory=persist_directory,
     )
+
+    try:
+        total_count = int(collection.count())
+    except Exception as exc:
+        logger.exception(
+            "Failed to read count before querying ChromaDB collection '%s'.",
+            collection.name,
+        )
+        raise VectorStoreError(
+            f"Could not access ChromaDB collection '{collection.name}'."
+        ) from exc
+
+    if total_count == 0:
+        logger.info("ChromaDB collection '%s' is empty; returning no results.", collection.name)
+        return []
+
+    distance_metric = get_collection_distance_metric(collection)
+    query_kwargs: dict[str, Any] = {
+        "query_embeddings": [cleaned_vector],
+        "n_results": min(top_k, total_count),
+        "include": ["documents", "metadatas", "distances"],
+    }
+    if cleaned_hash is not None:
+        query_kwargs["where"] = {"document_hash": cleaned_hash}
+
+    try:
+        raw_results = collection.query(**query_kwargs)
+    except Exception as exc:
+        logger.exception(
+            "Failed to query ChromaDB collection '%s'.",
+            collection.name,
+        )
+        raise VectorStoreError(
+            "Failed to search ChromaDB. Verify the query dimensions match stored vectors."
+        ) from exc
+
+    ids_batch = (raw_results.get("ids") or [[]])[0]
+    docs_batch = (raw_results.get("documents") or [[]])[0]
+    metas_batch = (raw_results.get("metadatas") or [[]])[0]
+    distances_batch = (raw_results.get("distances") or [[]])[0]
+
+    retrieved: list[RetrievedChunk] = []
+    for record_id, doc_text, meta, distance in zip(
+        ids_batch, docs_batch, metas_batch, distances_batch
+    ):
+        meta_dict = meta if isinstance(meta, dict) else {}
+        retrieved.append(
+            RetrievedChunk(
+                record_id=str(record_id),
+                chunk_id=str(meta_dict.get("chunk_id") or record_id),
+                text=str(doc_text or ""),
+                filename=str(meta_dict.get("filename") or "unknown"),
+                document_hash=str(meta_dict.get("document_hash") or ""),
+                page_number=int(meta_dict.get("page_number") or 0),
+                distance=float(distance),
+                distance_metric=distance_metric,
+            )
+        )
+
+    # Ensure ascending distance order (lowest distance = closest semantic match).
+    retrieved.sort(key=lambda item: item.distance)
+
+    logger.info(
+        "Retrieved %d chunk(s) from collection '%s' (top_k=%d, metric=%s, filter=%s).",
+        len(retrieved),
+        collection.name,
+        top_k,
+        distance_metric,
+        cleaned_hash[:12] if cleaned_hash else "none",
+    )
+    return retrieved
+
+
+def list_stored_documents(
+    collection_name: str = CHROMA_COLLECTION_NAME,
+    persist_directory: Path | str | None = None,
+    client: Any | None = None,
+) -> list[StoredDocumentInfo]:
+    """Return distinct PDFs stored in ChromaDB along with chunk counts."""
+    collection = get_or_create_collection(
+        client=client,
+        collection_name=collection_name,
+        persist_directory=persist_directory,
+    )
+    try:
+        if int(collection.count()) == 0:
+            return []
+        records = collection.get(include=["metadatas"])
+    except Exception as exc:
+        logger.exception(
+            "Failed to list stored documents in ChromaDB collection '%s'.",
+            collection.name,
+        )
+        raise VectorStoreError(
+            f"Could not read stored documents from '{collection.name}'."
+        ) from exc
+
+    doc_counts: dict[str, tuple[str, int]] = {}
+    for meta in records.get("metadatas") or []:
+        if not isinstance(meta, dict):
+            continue
+        doc_hash = str(meta.get("document_hash") or "").strip()
+        filename = str(meta.get("filename") or "unknown").strip()
+        if not doc_hash:
+            continue
+        existing_name, count = doc_counts.get(doc_hash, (filename, 0))
+        doc_counts[doc_hash] = (existing_name or filename, count + 1)
+
+    documents = [
+        StoredDocumentInfo(
+            filename=filename,
+            document_hash=doc_hash,
+            chunk_count=count,
+        )
+        for doc_hash, (filename, count) in doc_counts.items()
+    ]
+    documents.sort(key=lambda item: (item.filename.lower(), item.document_hash))
+    return documents

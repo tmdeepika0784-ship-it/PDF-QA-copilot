@@ -18,10 +18,13 @@ from src.pdf_processor import (
     extract_text_from_bytes,
     split_text_into_chunks,
 )
+from src.retrieval import SearchResponse, search_relevant_chunks
 from src.vector_store import (
+    StoredDocumentInfo,
     VectorStoreError,
     VectorStoreSummary,
     get_collection_info,
+    list_stored_documents,
     store_embedded_chunks,
 )
 
@@ -134,21 +137,130 @@ def render_extraction_results(
         )
 
 
-def main() -> None:
-    """Render the Streamlit UI for uploading PDFs and previewing extracted text."""
-    configure_logging()
-    logger = logging.getLogger(__name__)
-
-    st.set_page_config(page_title="PDF Q&A Copilot", page_icon="📄", layout="centered")
-    st.title("PDF Q&A Copilot")
-    st.caption("Upload a PDF document to extract and preview its text page by page.")
-
-    uploaded_file = st.file_uploader(
-        "Upload a PDF file",
-        type=["pdf"],
-        help="Select a text-based PDF document.",
+def _format_distance_explanation(distance_metric: str) -> str:
+    """Return an accurate beginner-friendly explanation of ChromaDB distance values."""
+    normalized = distance_metric.lower()
+    if normalized == "cosine":
+        return (
+            "Ordered by ChromaDB cosine distance (0.0 = identical direction, "
+            "lower distance = closer match; raw distance is not a similarity percentage)."
+        )
+    return (
+        f"Ordered by ChromaDB {distance_metric.upper()} distance (0.0 = exact match, "
+        "lower distance = closer match; raw distance is not a similarity percentage)."
     )
 
+
+def render_semantic_search_section() -> None:
+    """Render the semantic search input, filter, and retrieved chunk results."""
+    logger = logging.getLogger(__name__)
+    st.divider()
+    st.subheader("Semantic Search")
+    st.caption(
+        "Ask a natural-language question to retrieve the most relevant chunks from PDFs "
+        "already stored in ChromaDB."
+    )
+
+    try:
+        stored_docs: list[StoredDocumentInfo] = list_stored_documents()
+    except VectorStoreError as exc:
+        st.error(f"Database error: {exc}")
+        return
+    except Exception:
+        logger.exception("Unexpected error while reading stored PDFs from ChromaDB.")
+        st.error("Could not load stored documents from ChromaDB.")
+        return
+
+    if not stored_docs:
+        st.info(
+            "No PDF chunks are stored in ChromaDB yet. "
+            "Upload and process a PDF above to search it."
+        )
+        return
+
+    filter_labels = ["All stored PDFs"] + [
+        f"{doc.filename} ({doc.chunk_count} chunks)" for doc in stored_docs
+    ]
+    label_to_hash: dict[str, str | None] = {"All stored PDFs": None}
+    for doc in stored_docs:
+        label_to_hash[f"{doc.filename} ({doc.chunk_count} chunks)"] = doc.document_hash
+
+    col_query, col_k = st.columns([4, 1])
+    question = col_query.text_input(
+        "Ask a question",
+        placeholder="e.g. What are the key findings or recommendations?",
+        key="semantic_search_query",
+    )
+    top_k = col_k.number_input(
+        "Top k",
+        min_value=1,
+        max_value=20,
+        value=5,
+        step=1,
+        key="semantic_search_top_k",
+    )
+    selected_label = st.selectbox(
+        "Search scope",
+        options=filter_labels,
+        key="semantic_search_scope",
+    )
+    selected_hash = label_to_hash[selected_label]
+
+    if st.button("Search", type="primary", key="semantic_search_btn"):
+        if not question.strip():
+            st.warning("Please enter a question before searching.")
+        else:
+            try:
+                with st.spinner("Searching stored PDF chunks..."):
+                    response = search_relevant_chunks(
+                        query=question,
+                        top_k=int(top_k),
+                        document_hash=selected_hash,
+                    )
+                st.session_state["last_search_response"] = response
+            except EmbeddingError as exc:
+                logger.warning("Query embedding failed: %s", exc)
+                st.error(f"Embedding error: {exc}")
+            except VectorStoreError as exc:
+                logger.warning("ChromaDB search failed: %s", exc)
+                st.error(f"Database error: {exc}")
+            except ValueError as exc:
+                st.warning(str(exc))
+            except Exception:
+                logger.exception("Unexpected error during semantic search.")
+                st.error("An unexpected error occurred while searching.")
+
+    last_response: SearchResponse | None = st.session_state.get("last_search_response")
+    if last_response is None:
+        return
+
+    if not last_response.results:
+        st.info("No matching chunks were found for your question.")
+        return
+
+    st.caption(
+        f"Showing top {len(last_response.results)} result(s). "
+        + _format_distance_explanation(last_response.distance_metric)
+    )
+    for rank, item in enumerate(last_response.results, start=1):
+        st.markdown(
+            f"**#{rank} — {item.filename}** | "
+            f"Page {item.page_number} | "
+            f"Chunk `{item.chunk_id}` | "
+            f"Distance ({item.distance_metric}): `{item.distance:.4f}`"
+        )
+        st.text_area(
+            label=f"Result {rank} ({item.chunk_id})",
+            value=item.text,
+            height=140,
+            disabled=True,
+            label_visibility="collapsed",
+            key=f"search_result_{rank}_{item.record_id}",
+        )
+
+
+def _handle_uploaded_pdf(uploaded_file: object, logger: logging.Logger) -> None:
+    """Process an uploaded PDF through extraction, chunking, embedding, and storage."""
     if uploaded_file is None:
         st.info("Upload a PDF above to get started.")
         try:
@@ -291,6 +403,25 @@ def main() -> None:
         vector_summary=vector_summary,
         vector_error=vector_error,
     )
+
+
+def main() -> None:
+    """Render the Streamlit UI for PDF processing and semantic search."""
+    configure_logging()
+    logger = logging.getLogger(__name__)
+
+    st.set_page_config(page_title="PDF Q&A Copilot", page_icon="📄", layout="centered")
+    st.title("PDF Q&A Copilot")
+    st.caption("Upload a PDF document to extract and preview its text page by page.")
+
+    uploaded_file = st.file_uploader(
+        "Upload a PDF file",
+        type=["pdf"],
+        help="Select a text-based PDF document.",
+    )
+
+    _handle_uploaded_pdf(uploaded_file, logger)
+    render_semantic_search_section()
 
 
 if __name__ == "__main__":

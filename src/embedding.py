@@ -34,6 +34,7 @@ DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_BACKOFF_SECONDS = 5.0
 TPM_WINDOW_SECONDS = 60.0
 DEFAULT_TASK_TYPE = "RETRIEVAL_DOCUMENT"
+QUERY_TASK_TYPE = "RETRIEVAL_QUERY"
 
 _TOKEN_ESTIMATE_PATTERN = re.compile(r"\w+|[^\w\s]")
 _RETRY_MESSAGE_PATTERN = re.compile(r"retry\s+in\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
@@ -107,9 +108,12 @@ def _create_gemini_client(api_key: str | None = None) -> Any:
     return genai.Client(api_key=resolved_key)
 
 
-def _build_embed_config(output_dimensionality: int | None) -> Any:
-    """Create the EmbedContentConfig payload for document chunk embeddings."""
-    config_kwargs: dict[str, Any] = {"task_type": DEFAULT_TASK_TYPE}
+def _build_embed_config(
+    output_dimensionality: int | None,
+    task_type: str = DEFAULT_TASK_TYPE,
+) -> Any:
+    """Create the EmbedContentConfig payload for Gemini embedding calls."""
+    config_kwargs: dict[str, Any] = {"task_type": task_type}
     if output_dimensionality is not None:
         config_kwargs["output_dimensionality"] = output_dimensionality
 
@@ -615,3 +619,50 @@ def generate_embeddings(
         expected_dim or 0,
     )
     return embedded_chunks
+
+
+def generate_query_embedding(
+    query: str,
+    model: str = EMBEDDING_MODEL,
+    output_dimensionality: int | None = None,
+    api_key: str | None = None,
+    client: Any | None = None,
+) -> list[float]:
+    """Generate a Gemini embedding vector for a user question using RETRIEVAL_QUERY."""
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query must be a non-empty string.")
+    if output_dimensionality is not None:
+        _validate_positive_int(output_dimensionality, "output_dimensionality")
+
+    cleaned_query = query.strip()
+    active_client = client if client is not None else _create_gemini_client(api_key=api_key)
+    embed_config = _build_embed_config(
+        output_dimensionality=output_dimensionality,
+        task_type=QUERY_TASK_TYPE,
+    )
+
+    logger.info(
+        "Generating query embedding (%d chars) using model '%s' and task_type='%s'.",
+        len(cleaned_query),
+        model,
+        QUERY_TASK_TYPE,
+    )
+
+    try:
+        response = active_client.models.embed_content(
+            model=model,
+            contents=cleaned_query,
+            config=embed_config,
+        )
+        vectors = _extract_vectors_from_response(response, expected_count=1)
+        return vectors[0]
+    except EmbeddingError:
+        raise
+    except APIError as exc:
+        _log_api_error(exc)
+        raise EmbeddingError(_format_api_error_message(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error while generating Gemini query embedding.")
+        raise EmbeddingError(
+            "Failed to generate query embedding due to an unexpected error."
+        ) from exc
